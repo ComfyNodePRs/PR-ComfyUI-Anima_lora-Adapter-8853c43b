@@ -14,7 +14,6 @@ instead of being averaged out by a uniform bake.
 import importlib
 import json
 import logging
-import os
 import re
 import sys
 from collections import OrderedDict
@@ -241,23 +240,28 @@ def _extract_lora_sd(
     # Same rationale as ``hydra_prefixes``: their ``lora_down_{c,f}.weight``
     # / ``router.*`` / ``alpha`` look like orphans to ComfyUI's loader and
     # would surface as "lora key not loaded" warnings if passed through.
-    chimera_dual_a_prefixes = {
-        key.rsplit(".lora_ups_c.", 1)[0]
-        for key in weights_sd
-        if ".lora_ups_c." in key
-    } | {
-        key.rsplit(".lora_ups_f.", 1)[0]
-        for key in weights_sd
-        if ".lora_ups_f." in key
-    } | {
-        key[: -len(".lora_down_c.weight")]
-        for key in weights_sd
-        if key.endswith(".lora_down_c.weight")
-    } | {
-        key[: -len(".lora_down_f.weight")]
-        for key in weights_sd
-        if key.endswith(".lora_down_f.weight")
-    }
+    chimera_dual_a_prefixes = (
+        {
+            key.rsplit(".lora_ups_c.", 1)[0]
+            for key in weights_sd
+            if ".lora_ups_c." in key
+        }
+        | {
+            key.rsplit(".lora_ups_f.", 1)[0]
+            for key in weights_sd
+            if ".lora_ups_f." in key
+        }
+        | {
+            key[: -len(".lora_down_c.weight")]
+            for key in weights_sd
+            if key.endswith(".lora_down_c.weight")
+        }
+        | {
+            key[: -len(".lora_down_f.weight")]
+            for key in weights_sd
+            if key.endswith(".lora_down_f.weight")
+        }
+    )
 
     out: Dict[str, torch.Tensor] = {}
     has_up = False
@@ -272,7 +276,11 @@ def _extract_lora_sd(
             continue  # ChimeraHydra network-level ContentRouter
             # (content_router_source="crossattn") — handled in the
             # chimera branch of load_adapter alongside freq_router.
-        if key.endswith(".lora_up_weight") or key.endswith(".lora_up_c_weight") or key.endswith(".lora_up_f_weight"):
+        if (
+            key.endswith(".lora_up_weight")
+            or key.endswith(".lora_up_c_weight")
+            or key.endswith(".lora_up_f_weight")
+        ):
             continue  # Stacked-ups runtime form (shouldn't appear post-save)
         prefix = key.split(".", 1)[0]
         if prefix in hydra_prefixes:
@@ -439,9 +447,7 @@ def load_adapter(file_path: str) -> dict:
         # shape (shared ``lora_down`` + per-expert ``lora_ups.{i}``) plus
         # a top-level ``freq_router.net.*`` block and K_c-narrowed per-
         # Linear content router. No-op when ss_use_chimera_hydra != "true".
-        _attach_single_a_chimera_metadata(
-            hydra, weights_sd, file_metadata, file_path
-        )
+        _attach_single_a_chimera_metadata(hydra, weights_sd, file_metadata, file_path)
 
     # ChimeraHydra dual-A on-disk format (post-c4851b6): two independent A's
     # per Linear (``lora_down_c.weight`` + ``lora_down_f.weight``) and two
@@ -459,10 +465,6 @@ def load_adapter(file_path: str) -> dict:
         "hydra": hydra,
         "chimera_dual_a": chimera_dual,
         "reft": _parse_reft(weights_sd),
-        # ss_ext_pack_sha: the LoRA was trained through a CJK vocab pack and
-        # is coupled to its rows + routing (vocab_pack.check_pack_vs_adapter).
-        "ext_pack": str(file_metadata.get("ss_ext_pack", "") or ""),
-        "ext_pack_sha": str(file_metadata.get("ss_ext_pack_sha", "") or ""),
     }
     _adapter_cache[file_path] = bundle
 
@@ -501,9 +503,7 @@ def load_adapter(file_path: str) -> dict:
     if bundle["chimera_dual_a"] is not None:
         cd = bundle["chimera_dual_a"]
         cr_tag = (
-            ", ContentRouter=crossattn"
-            if cd.get("content_router") is not None
-            else ""
+            ", ContentRouter=crossattn" if cd.get("content_router") is not None else ""
         )
         summary.append(
             f"ChimeraDualA(K_c={cd['num_experts_content']} + K_f="
@@ -947,9 +947,7 @@ def _apply_hydra_live_to_model(model, hydra_data: dict, strength: float) -> int:
             else ""
         )
         if str(chimera_data.get("freq_router_mode", "learned")) == "fei":
-            freq_desc = (
-                f"freq=hardwired-FEI(τ={chimera_data.get('freq_router_fei_tau', 1.0):g})"
-            )
+            freq_desc = f"freq=hardwired-FEI(τ={chimera_data.get('freq_router_fei_tau', 1.0):g})"
         else:
             freq_desc = (
                 f"FreqRouter input=FEI({chimera_data['fei_feature_dim']}) + "
@@ -1100,35 +1098,6 @@ def _apply_reft_to_model(model, reft_blocks: Dict[int, dict], strength: float) -
     return patched
 
 
-def _record_ext_pack_stamp(model, bundle: dict) -> None:
-    """Stash the LoRA's ``ss_ext_pack_sha`` on ``model_options`` and compare
-    it with a vocab pack already applied upstream (either node order)."""
-    sha = bundle.get("ext_pack_sha") or ""
-    if not sha:
-        return
-    opts = getattr(model, "model_options", None)
-    if not isinstance(opts, dict):
-        return
-    from . import vocab_pack as _vp
-
-    name = bundle.get("ext_pack") or os.path.basename(bundle["path"])
-    opts[_vp.ADAPTER_SHA_KEY] = sha
-    opts[_vp.ADAPTER_NAME_KEY] = name
-    pack_sha = opts.get(_vp.PACK_SHA_KEY, "")
-    if pack_sha:
-        _vp.check_pack_vs_adapter(opts.get(_vp.PACK_NAME_KEY, "?"), pack_sha, name, sha)
-    else:
-        logger.warning(
-            "%s was trained through vocab pack %s (sha %s…) but no "
-            "AnimaVocabPackLoader precedes it in this chain — CJK / quoted "
-            "prompt spans will not reach the rows it was trained on. Add the "
-            "vocab pack node (before or after this one) with that pack.",
-            os.path.basename(bundle["path"]),
-            name,
-            sha[:12],
-        )
-
-
 def apply_adapter(
     model, file_path: str, strength_lora: float, strength_reft: float
 ) -> bool:
@@ -1138,7 +1107,6 @@ def apply_adapter(
     """
     bundle = load_adapter(file_path)
     applied_any = False
-    _record_ext_pack_stamp(model, bundle)
 
     if bundle["hydra"] is not None:
         n = _apply_hydra_live_to_model(model, bundle["hydra"], strength_lora)

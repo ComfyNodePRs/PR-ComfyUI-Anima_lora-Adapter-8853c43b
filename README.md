@@ -45,7 +45,7 @@ SoftREPA-parameterization soft tokens (Lee et al., arXiv:2503.08250): a bank of 
 | `model` + `clip` | both are patched — wire **both** outputs onward |
 | `vocab_pack` | pack from `models/vocab_packs/` — a `.safetensors` + `.json` pair with the same stem (copy **both** files) |
 
-Lets you type Japanese directly in the prompt (danbooru tags like `猫耳, 銀髪`, quoted phrases, mixed prompts) instead of translating to English first. A vocab pack is **not a LoRA**: it is a table of trained extra text-embedding rows (ids ≥ 32128) plus a JSON sidecar with the segmentation/row maps. The returned CLIP re-tokenizes CJK spans onto those rows via the pack's hybrid encoder (Qwen-tokenized CJK, ordinary T5 for everything else — prompt weighting `(タグ:1.2)` works); the returned MODEL serves the rows through a hook on `llm_adapter.embed`. **English-only prompts are bit-identical with or without this node.** Composes with any Anima checkpoint / LoRA / the other loaders (disjoint parameters). Packs with a quote partition (3.10.0+) route quoted lines — `「…」`, `『…』`, `"…"` — to a content-free isotropic block and bare tags to the trained rows; a LoRA trained through a pack (`ss_ext_pack_sha` in its metadata) is checked against the loaded pack and a mismatch is logged. Packs: [anima-vocab-pack-cjk](https://huggingface.co/sorryhyun/anima-vocab-pack-cjk) (Japanese rendering trained; `preview3` needs this node ≥ 3.12.0, `preview4` ≥ 3.13.0, `jp_v1` ≥ 3.14.0; ko/zh not trained yet).
+Lets you type Japanese directly in the prompt (danbooru tags like `猫耳, 銀髪`, quoted phrases, mixed prompts) instead of translating to English first. A vocab pack is **not a LoRA**: it is a table of trained extra text-embedding rows (ids ≥ 32128) plus a JSON sidecar with the segmentation/row maps. The returned CLIP re-tokenizes CJK spans onto those rows via the pack's hybrid encoder (Qwen-tokenized CJK, ordinary T5 for everything else — prompt weighting `(タグ:1.2)` works); the returned MODEL serves the rows through a hook on `llm_adapter.embed`. **English-only prompts are bit-identical with or without this node.** Composes with any Anima checkpoint / LoRA / the other loaders (disjoint parameters). Packs with a quote partition (3.10.0+) route quoted lines — `「…」`, `『…』`, `"…"` — to a content-free isotropic block and bare tags to the trained rows. Packs: [anima-vocab-pack-cjk](https://huggingface.co/sorryhyun/anima-vocab-pack-cjk) (Japanese rendering trained; `preview3` needs this node ≥ 3.12.0, `preview4` ≥ 3.13.0, `jp_v1` ≥ 3.14.0; ko/zh not trained yet).
 
 ### Anima Merged Loader (CJK)
 
@@ -103,10 +103,12 @@ New `AnimaMergedLoader` node `(unet_name, clip_name, weight_dtype) → (MODEL, C
 for a DiT file that carries a vocab pack (`llm_adapter.ext_embed.weight` +
 the pack's `.json` in metadata `ss_ext_pack_mapping`). The pack is split off
 the state dict before the DiT is built, then applied as the Vocab Pack Loader
-applies it; the pack digest is the pair's, so a LoRA stamped with
-`ss_ext_pack_sha` is checked the same way. Checked on `anima_jp_extended`
-(base DiT + `jp_v1`): EN renders bitwise equal to UNETLoader + CLIPLoader, JA
-renders bitwise equal to the Vocab Pack Loader on the pair.
+applies it. Checked on `anima_jp_extended` (base DiT + `jp_v1`): EN renders
+bitwise equal to UNETLoader + CLIPLoader, JA renders bitwise equal to the
+Vocab Pack Loader on the pair.
+
+Removed: the LoRA↔pack digest check (3.10.0). A LoRA trains no pack
+parameter, so a LoRA's `ss_ext_pack_sha` is no longer read or compared.
 
 ### 3.14.0 — 2026-10-05 — vocab pack: dot runs
 

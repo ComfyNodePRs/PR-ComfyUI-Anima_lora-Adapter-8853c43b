@@ -35,10 +35,7 @@ content-free rows regenerated from ``mapping["iso"]`` (seed, dim, norm) —
 that mirrors the trained rows at an offset. Text inside ``「…」`` / ``『…』`` /
 ``"…"`` routes to the mirror, bare CJK to the trained rows (the rule is the
 pack's ``route.quotes``). A pack shipped seed-only (no iso rows in the
-safetensors) is regenerated here at load. The pack's digest
-(``ext_vocab.pack_digest``) is compared with the ``ss_ext_pack_sha`` a LoRA
-trained through a pack stamps — either node order — and a mismatch logs a
-warning (the LoRA still applies).
+safetensors) is regenerated here at load.
 
 Per-glyph routing (3.12.0) and the encode fold (3.13.0): a pack with
 ``mapping["glyph_route"]`` encodes every JA Qwen token as its glyphs' single
@@ -97,16 +94,6 @@ T5_UNK_ID = _ev.T5_UNK_ID
 
 # Cache: path -> (ext table fp32 cpu, mapping dict).
 _pack_cache: Dict[str, Tuple[torch.Tensor, dict]] = {}
-# Cache: path -> pack digest (``ext_vocab.pack_digest``), "" when the vendored
-# runtime predates it.
-_digest_cache: Dict[str, str] = {}
-
-# ``model_options`` keys the two loaders use to find each other, whichever
-# runs first (ModelPatcher.clone() carries model_options forward).
-PACK_SHA_KEY = "anima_vocab_pack_sha"
-PACK_NAME_KEY = "anima_vocab_pack"
-ADAPTER_SHA_KEY = "anima_adapter_ext_pack_sha"
-ADAPTER_NAME_KEY = "anima_adapter_ext_pack"
 
 
 def load_vocab_pack(path: str) -> Tuple[torch.Tensor, dict]:
@@ -137,9 +124,6 @@ def load_vocab_pack(path: str) -> Tuple[torch.Tensor, dict]:
     mapping = json.loads(sidecar.read_text(encoding="utf-8"))
     table = _prepare_table(table, mapping, path)
     _pack_cache[path] = (table, mapping)
-    _digest_cache[path] = (
-        _ev.pack_digest(table, mapping) if hasattr(_ev, "pack_digest") else ""
-    )
     return table, mapping
 
 
@@ -168,28 +152,22 @@ def _prepare_table(table: torch.Tensor, mapping: dict, path: str) -> torch.Tenso
     return table
 
 
-def vocab_pack_digest(path: str) -> str:
-    """``ext_vocab.pack_digest`` of a loaded pack ("" if unavailable)."""
-    load_vocab_pack(path)
-    return _digest_cache.get(path, "")
-
-
 # A merged checkpoint (anima_lora ``vocab_pack.merge_pack_into_dit`` — keep the
 # names in step): a DiT file whose ``<prefix>llm_adapter.ext_embed.weight`` is
 # the pack's raw ``ext_embed`` and whose metadata carries the JSON sidecar
-# verbatim plus the ``ss_ext_pack`` / ``ss_ext_pack_sha`` stamp. The stock
-# ``llm_adapter.embed`` stays 32128 rows, so UNETLoader loads it as plain Anima.
+# verbatim. The stock ``llm_adapter.embed`` stays 32128 rows, so UNETLoader
+# loads it as plain Anima.
 MERGED_EXT_SUFFIX = "llm_adapter.ext_embed.weight"
 MERGED_META_MAPPING = "ss_ext_pack_mapping"
 
-# Cache: path -> (table, mapping, digest, name) of a merged checkpoint's pack.
+# Cache: path -> (table, mapping) of a merged checkpoint's pack.
 _merged_cache: Dict[str, tuple] = {}
 
 
 def split_merged(sd: dict, metadata: dict, path: str):
     """Pop the pack out of a merged checkpoint's state dict.
 
-    Returns ``(table, mapping, digest, name)`` with ``sd`` left as a plain DiT
+    Returns ``(table, mapping)`` with ``sd`` left as a plain DiT
     state dict, or ``None`` (``sd`` untouched) for a file without a pack.
     """
     ext = [k for k in sd if k.endswith(MERGED_EXT_SUFFIX)]
@@ -206,23 +184,16 @@ def split_merged(sd: dict, metadata: dict, path: str):
         )
     mapping = json.loads(md[MERGED_META_MAPPING])
     table = _prepare_table(raw.float().cpu(), mapping, path)
-    digest = _ev.pack_digest(table, mapping) if hasattr(_ev, "pack_digest") else ""
-    stamped = md.get("ss_ext_pack_sha", "")
-    if digest and stamped and stamped != digest:
-        raise ValueError(
-            f"{os.path.basename(path)}: pack rows / mapping do not match the "
-            f"stamped digest ({stamped[:12]}… vs {digest[:12]}…) — the file is "
-            "damaged or was edited after merging."
-        )
-    name = md.get("ss_ext_pack", "") or os.path.basename(path)
-    _merged_cache[path] = (table, mapping, digest, name)
+    _merged_cache[path] = (table, mapping)
     return _merged_cache[path]
 
 
-def load_merged_diffusion_model(unet_path: str, model_options: dict, disable_dynamic=False):
+def load_merged_diffusion_model(
+    unet_path: str, model_options: dict, disable_dynamic=False
+):
     """``comfy.sd.load_diffusion_model`` for a merged checkpoint: the pack is
     split off before the DiT is built. Returns ``(patcher, pack)`` with
-    ``pack = (table, mapping, digest, name)`` or ``None`` for a plain file.
+    ``pack = (table, mapping)`` or ``None`` for a plain file.
 
     Registers itself (DiT only) as the patcher's ``cached_patcher_init``, so
     multigpu / non-dynamic clones rebuild a plain DiT and keep the hooks.
@@ -233,7 +204,10 @@ def load_merged_diffusion_model(unet_path: str, model_options: dict, disable_dyn
     sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
     pack = split_merged(sd, metadata, unet_path)
     model = comfy.sd.load_diffusion_model_state_dict(
-        sd, model_options=model_options, metadata=metadata, disable_dynamic=disable_dynamic
+        sd,
+        model_options=model_options,
+        metadata=metadata,
+        disable_dynamic=disable_dynamic,
     )
     if model is None:
         raise RuntimeError(f"Could not detect model type of: {unet_path}")
@@ -243,28 +217,6 @@ def load_merged_diffusion_model(unet_path: str, model_options: dict, disable_dyn
 
 def _load_merged_dit(unet_path: str, model_options: dict, disable_dynamic=False):
     return load_merged_diffusion_model(unet_path, model_options, disable_dynamic)[0]
-
-
-def check_pack_vs_adapter(
-    pack_name: str, pack_sha: str, adapter_name: str, adapter_sha: str
-) -> bool:
-    """Warn (once per pairing) when a LoRA's stamped pack digest differs from
-    the loaded pack's. Returns True when they match or nothing to compare."""
-    if not pack_sha or not adapter_sha:
-        return True
-    if pack_sha == adapter_sha:
-        return True
-    logger.warning(
-        "vocab pack mismatch: adapter was trained through pack %s (sha %s…) "
-        "but the loaded vocab pack is %s (sha %s…). CJK / quoted prompt spans "
-        "will hit rows the LoRA never saw; use the pack the LoRA was trained "
-        "with (English prompts are unaffected).",
-        adapter_name,
-        adapter_sha[:12],
-        pack_name,
-        pack_sha[:12],
-    )
-    return False
 
 
 def build_encoder(clip, mapping: dict):
@@ -346,9 +298,7 @@ class VocabPackTokenizer:
                 segment = enc.folded(segment)
             quotes = enc.quote_spans(segment) if cut_runs is not None else []
             start = 0
-            for kind, span in _ev.segment_runs(
-                segment, getattr(enc, "route", None)
-            ):
+            for kind, span in _ev.segment_runs(segment, getattr(enc, "route", None)):
                 if kind == "cjk" and cut_runs is not None:
                     ids, _offs = cut_runs(span, start, quotes)
                 elif kind == "cjk":
@@ -371,24 +321,13 @@ class VocabPackTokenizer:
         return getattr(self._vp_inner, name)
 
 
-def apply_vocab_pack(
-    model, table: torch.Tensor, *, digest: str = "", name: str = ""
-) -> None:
+def apply_vocab_pack(model, table: torch.Tensor) -> None:
     """Install the ext-row hooks on an already-cloned ModelPatcher.
 
     The table stays on CPU in fp32; only the rows a prompt actually uses are
     gathered and moved to the embed output's device/dtype (a handful of KB
-    per encode — no resident VRAM cost). ``digest``/``name`` are recorded
-    in ``model_options`` so an adapter loaded later (or earlier) can be
-    checked against the pack.
+    per encode — no resident VRAM cost).
     """
-    opts = getattr(model, "model_options", None)
-    if isinstance(opts, dict):
-        opts[PACK_SHA_KEY] = digest
-        opts[PACK_NAME_KEY] = name
-        check_pack_vs_adapter(
-            name, digest, opts.get(ADAPTER_NAME_KEY, "?"), opts.get(ADAPTER_SHA_KEY, "")
-        )
     diffusion_model = model.get_model_object("diffusion_model")
     if not hasattr(diffusion_model, "llm_adapter"):
         raise RuntimeError(

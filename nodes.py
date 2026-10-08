@@ -40,7 +40,6 @@ from .vocab_pack import (
     build_encoder,
     load_merged_diffusion_model,
     load_vocab_pack,
-    vocab_pack_digest,
 )
 
 # Vocab packs are not LoRAs — give them their own models/ folder so they
@@ -395,12 +394,7 @@ class AnimaVocabPackLoader:
         table, mapping = load_vocab_pack(file_path)
         encoder = build_encoder(clip, mapping)
         new_model = model.clone()
-        apply_vocab_pack(
-            new_model,
-            table,
-            digest=vocab_pack_digest(file_path),
-            name=os.path.basename(file_path),
-        )
+        apply_vocab_pack(new_model, table)
         new_clip = clip.clone()
         new_clip.tokenizer = VocabPackTokenizer(new_clip.tokenizer, encoder)
         return (new_model, new_clip)
@@ -422,7 +416,9 @@ class AnimaMergedLoader:
             "required": {
                 "unet_name": (
                     folder_paths.get_filename_list("diffusion_models"),
-                    {"tooltip": "Merged Anima checkpoint from models/diffusion_models/."},
+                    {
+                        "tooltip": "Merged Anima checkpoint from models/diffusion_models/."
+                    },
                 ),
                 "clip_name": (
                     folder_paths.get_filename_list("text_encoders"),
@@ -471,9 +467,11 @@ class AnimaMergedLoader:
                 unet_name,
             )
             return (model, clip)
-        table, mapping, digest, name = pack
-        apply_vocab_pack(model, table, digest=digest, name=name)
-        clip.tokenizer = VocabPackTokenizer(clip.tokenizer, build_encoder(clip, mapping))
+        table, mapping = pack
+        apply_vocab_pack(model, table)
+        clip.tokenizer = VocabPackTokenizer(
+            clip.tokenizer, build_encoder(clip, mapping)
+        )
         return (model, clip)
 
 
