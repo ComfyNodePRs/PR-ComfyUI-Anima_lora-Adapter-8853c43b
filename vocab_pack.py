@@ -135,6 +135,16 @@ def load_vocab_pack(path: str) -> Tuple[torch.Tensor, dict]:
             ".safetensors + .json pair with the same stem; copy both files."
         )
     mapping = json.loads(sidecar.read_text(encoding="utf-8"))
+    table = _prepare_table(table, mapping, path)
+    _pack_cache[path] = (table, mapping)
+    _digest_cache[path] = (
+        _ev.pack_digest(table, mapping) if hasattr(_ev, "pack_digest") else ""
+    )
+    return table, mapping
+
+
+def _prepare_table(table: torch.Tensor, mapping: dict, path: str) -> torch.Tensor:
+    """Regenerate a seed-only ``iso`` block and check the row count."""
     if hasattr(_ev, "materialize_iso"):
         n_before = table.shape[0]
         table = _ev.materialize_iso(table, mapping)
@@ -155,17 +165,84 @@ def load_vocab_pack(path: str) -> Tuple[torch.Tensor, dict]:
             f"vocab pack mismatch: sidecar says {mapping['rows']} rows, "
             f"tensor has {table.shape[0]} — the .json is from a different pack."
         )
-    _pack_cache[path] = (table, mapping)
-    _digest_cache[path] = (
-        _ev.pack_digest(table, mapping) if hasattr(_ev, "pack_digest") else ""
-    )
-    return table, mapping
+    return table
 
 
 def vocab_pack_digest(path: str) -> str:
     """``ext_vocab.pack_digest`` of a loaded pack ("" if unavailable)."""
     load_vocab_pack(path)
     return _digest_cache.get(path, "")
+
+
+# A merged checkpoint (anima_lora ``vocab_pack.merge_pack_into_dit`` — keep the
+# names in step): a DiT file whose ``<prefix>llm_adapter.ext_embed.weight`` is
+# the pack's raw ``ext_embed`` and whose metadata carries the JSON sidecar
+# verbatim plus the ``ss_ext_pack`` / ``ss_ext_pack_sha`` stamp. The stock
+# ``llm_adapter.embed`` stays 32128 rows, so UNETLoader loads it as plain Anima.
+MERGED_EXT_SUFFIX = "llm_adapter.ext_embed.weight"
+MERGED_META_MAPPING = "ss_ext_pack_mapping"
+
+# Cache: path -> (table, mapping, digest, name) of a merged checkpoint's pack.
+_merged_cache: Dict[str, tuple] = {}
+
+
+def split_merged(sd: dict, metadata: dict, path: str):
+    """Pop the pack out of a merged checkpoint's state dict.
+
+    Returns ``(table, mapping, digest, name)`` with ``sd`` left as a plain DiT
+    state dict, or ``None`` (``sd`` untouched) for a file without a pack.
+    """
+    ext = [k for k in sd if k.endswith(MERGED_EXT_SUFFIX)]
+    if not ext:
+        return None
+    raw = sd.pop(ext[0])
+    if path in _merged_cache:
+        return _merged_cache[path]
+    md = metadata or {}
+    if MERGED_META_MAPPING not in md:
+        raise ValueError(
+            f"{os.path.basename(path)} has {ext[0]} but no '{MERGED_META_MAPPING}' "
+            "metadata — not a merged Anima checkpoint."
+        )
+    mapping = json.loads(md[MERGED_META_MAPPING])
+    table = _prepare_table(raw.float().cpu(), mapping, path)
+    digest = _ev.pack_digest(table, mapping) if hasattr(_ev, "pack_digest") else ""
+    stamped = md.get("ss_ext_pack_sha", "")
+    if digest and stamped and stamped != digest:
+        raise ValueError(
+            f"{os.path.basename(path)}: pack rows / mapping do not match the "
+            f"stamped digest ({stamped[:12]}… vs {digest[:12]}…) — the file is "
+            "damaged or was edited after merging."
+        )
+    name = md.get("ss_ext_pack", "") or os.path.basename(path)
+    _merged_cache[path] = (table, mapping, digest, name)
+    return _merged_cache[path]
+
+
+def load_merged_diffusion_model(unet_path: str, model_options: dict, disable_dynamic=False):
+    """``comfy.sd.load_diffusion_model`` for a merged checkpoint: the pack is
+    split off before the DiT is built. Returns ``(patcher, pack)`` with
+    ``pack = (table, mapping, digest, name)`` or ``None`` for a plain file.
+
+    Registers itself (DiT only) as the patcher's ``cached_patcher_init``, so
+    multigpu / non-dynamic clones rebuild a plain DiT and keep the hooks.
+    """
+    import comfy.sd
+    import comfy.utils
+
+    sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
+    pack = split_merged(sd, metadata, unet_path)
+    model = comfy.sd.load_diffusion_model_state_dict(
+        sd, model_options=model_options, metadata=metadata, disable_dynamic=disable_dynamic
+    )
+    if model is None:
+        raise RuntimeError(f"Could not detect model type of: {unet_path}")
+    model.cached_patcher_init = (_load_merged_dit, (unet_path, model_options))
+    return model, pack
+
+
+def _load_merged_dit(unet_path: str, model_options: dict, disable_dynamic=False):
+    return load_merged_diffusion_model(unet_path, model_options, disable_dynamic)[0]
 
 
 def check_pack_vs_adapter(

@@ -18,9 +18,12 @@ a workflow needs more than one:
   - ``AnimaVocabPackLoader`` — CJK vocab pack: extended T5-side
     embedding rows + hybrid CJK tokenization so Japanese prompts work
     typed directly. Takes and returns (MODEL, CLIP) — wire both.
+  - ``AnimaMergedLoader`` — a merged checkpoint (DiT + vocab pack in one
+    file) plus its Qwen3 text encoder → (MODEL, CLIP), the pack applied.
 
 ``AnimaFeraLoader`` was added in v3.1.0; ``AnimaSoftTokensLoader`` in
-v3.6.0; ``AnimaVocabPackLoader`` in v3.9.0. The ``AnimaPostfixLoader``
+v3.6.0; ``AnimaVocabPackLoader`` in v3.9.0; ``AnimaMergedLoader`` in
+v3.15.0. The ``AnimaPostfixLoader``
 node was retired when the postfix training method was archived (no live
 trainer).
 """

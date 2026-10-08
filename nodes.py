@@ -25,6 +25,7 @@ training method was archived (the prefix / postfix / cond splice has no
 live trainer; see the repo's _archive/postfix/).
 """
 
+import logging
 import os
 
 import folder_paths
@@ -37,6 +38,7 @@ from .vocab_pack import (
     VocabPackTokenizer,
     apply_vocab_pack,
     build_encoder,
+    load_merged_diffusion_model,
     load_vocab_pack,
     vocab_pack_digest,
 )
@@ -47,6 +49,8 @@ folder_paths.add_model_folder_path(
     "vocab_packs", os.path.join(folder_paths.models_dir, "vocab_packs")
 )
 os.makedirs(os.path.join(folder_paths.models_dir, "vocab_packs"), exist_ok=True)
+
+logger = logging.getLogger(__name__)
 
 
 class AnimaAdapterLoader:
@@ -402,12 +406,84 @@ class AnimaVocabPackLoader:
         return (new_model, new_clip)
 
 
+class AnimaMergedLoader:
+    """Load a merged Anima checkpoint (DiT + vocab pack in one file) with its
+    text encoder.
+
+    Replaces UNETLoader + CLIPLoader + AnimaVocabPackLoader: the pack rows and
+    their routing map ride inside the diffusion-model file (anima_lora's
+    ``scripts/toolkits/merge_vocab_pack.py``), and the CLIP's tokenizer is
+    wrapped from them. A file without a pack loads as plain Anima.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "unet_name": (
+                    folder_paths.get_filename_list("diffusion_models"),
+                    {"tooltip": "Merged Anima checkpoint from models/diffusion_models/."},
+                ),
+                "clip_name": (
+                    folder_paths.get_filename_list("text_encoders"),
+                    {"tooltip": "Anima's stock Qwen3 0.6B text encoder."},
+                ),
+                "weight_dtype": (
+                    ["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],
+                    {"advanced": True},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "CLIP")
+    FUNCTION = "load"
+    CATEGORY = "loaders"
+    DESCRIPTION = (
+        "Anima merged checkpoint loader. Loads a diffusion model that carries "
+        "CJK vocab-pack rows plus the Qwen3 text encoder, and returns a MODEL "
+        "that serves the rows and a CLIP that routes Japanese spans to them. "
+        "English-only prompts are bit-identical to plain Anima."
+    )
+
+    def load(self, unet_name, clip_name, weight_dtype):
+        import comfy.sd
+        import torch
+
+        model_options = {}
+        if weight_dtype == "fp8_e4m3fn":
+            model_options["dtype"] = torch.float8_e4m3fn
+        elif weight_dtype == "fp8_e4m3fn_fast":
+            model_options["dtype"] = torch.float8_e4m3fn
+            model_options["fp8_optimizations"] = True
+        elif weight_dtype == "fp8_e5m2":
+            model_options["dtype"] = torch.float8_e5m2
+
+        unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        model, pack = load_merged_diffusion_model(unet_path, model_options)
+        clip_path = folder_paths.get_full_path_or_raise("text_encoders", clip_name)
+        clip = comfy.sd.load_clip(
+            ckpt_paths=[clip_path],
+            embedding_directory=folder_paths.get_folder_paths("embeddings"),
+        )
+        if pack is None:
+            logger.warning(
+                "AnimaMergedLoader: %s carries no vocab pack — loaded as plain Anima.",
+                unet_name,
+            )
+            return (model, clip)
+        table, mapping, digest, name = pack
+        apply_vocab_pack(model, table, digest=digest, name=name)
+        clip.tokenizer = VocabPackTokenizer(clip.tokenizer, build_encoder(clip, mapping))
+        return (model, clip)
+
+
 NODE_CLASS_MAPPINGS = {
     "AnimaAdapterLoader": AnimaAdapterLoader,
     "AnimaFeraLoader": AnimaFeraLoader,
     "AnimaSoftTokensLoader": AnimaSoftTokensLoader,
     "AnimaTurboPerStepExpertLoader": AnimaTurboPerStepExpertLoader,
     "AnimaVocabPackLoader": AnimaVocabPackLoader,
+    "AnimaMergedLoader": AnimaMergedLoader,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -416,4 +492,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "AnimaSoftTokensLoader": "Anima Soft Tokens Loader",
     "AnimaTurboPerStepExpertLoader": "Anima Turbo Per-Step Expert Loader",
     "AnimaVocabPackLoader": "Anima Vocab Pack Loader (CJK)",
+    "AnimaMergedLoader": "Anima Merged Loader (CJK)",
 }

@@ -15,7 +15,7 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/sorryhyun/ComfyUI-Anima_lora-Adapter
 ```
 
-The nodes appear as **Anima Adapter Loader**, **Anima FeRA Loader**, **Anima Soft Tokens Loader**, **Anima Turbo Per-Step Expert Loader**, and **Anima Vocab Pack Loader (CJK)** in the loaders menu. No extra dependencies — the router kernels and the vocab-pack runtime ship bundled under `_vendor/`.
+The nodes appear as **Anima Adapter Loader**, **Anima FeRA Loader**, **Anima Soft Tokens Loader**, **Anima Turbo Per-Step Expert Loader**, **Anima Vocab Pack Loader (CJK)** and **Anima Merged Loader (CJK)** in the loaders menu. No extra dependencies — the router kernels and the vocab-pack runtime ship bundled under `_vendor/`.
 
 ## The loaders
 
@@ -45,7 +45,17 @@ SoftREPA-parameterization soft tokens (Lee et al., arXiv:2503.08250): a bank of 
 | `model` + `clip` | both are patched — wire **both** outputs onward |
 | `vocab_pack` | pack from `models/vocab_packs/` — a `.safetensors` + `.json` pair with the same stem (copy **both** files) |
 
-Lets you type Japanese directly in the prompt (danbooru tags like `猫耳, 銀髪`, quoted phrases, mixed prompts) instead of translating to English first. A vocab pack is **not a LoRA**: it is a table of trained extra text-embedding rows (ids ≥ 32128) plus a JSON sidecar with the segmentation/row maps. The returned CLIP re-tokenizes CJK spans onto those rows via the pack's hybrid encoder (Qwen-tokenized CJK, ordinary T5 for everything else — prompt weighting `(タグ:1.2)` works); the returned MODEL serves the rows through a hook on `llm_adapter.embed`. **English-only prompts are bit-identical with or without this node.** Composes with any Anima checkpoint / LoRA / the other loaders (disjoint parameters). Packs with a quote partition (3.10.0+) route quoted lines — `「…」`, `『…』`, `"…"` — to a content-free isotropic block and bare tags to the trained rows; a LoRA trained through a pack (`ss_ext_pack_sha` in its metadata) is checked against the loaded pack and a mismatch is logged. Packs: [anima-vocab-pack-cjk](https://huggingface.co/sorryhyun/anima-vocab-pack-cjk) (Japanese rendering trained; `preview3` needs this node ≥ 3.12.0, `preview4` ≥ 3.13.0; ko/zh not trained yet).
+Lets you type Japanese directly in the prompt (danbooru tags like `猫耳, 銀髪`, quoted phrases, mixed prompts) instead of translating to English first. A vocab pack is **not a LoRA**: it is a table of trained extra text-embedding rows (ids ≥ 32128) plus a JSON sidecar with the segmentation/row maps. The returned CLIP re-tokenizes CJK spans onto those rows via the pack's hybrid encoder (Qwen-tokenized CJK, ordinary T5 for everything else — prompt weighting `(タグ:1.2)` works); the returned MODEL serves the rows through a hook on `llm_adapter.embed`. **English-only prompts are bit-identical with or without this node.** Composes with any Anima checkpoint / LoRA / the other loaders (disjoint parameters). Packs with a quote partition (3.10.0+) route quoted lines — `「…」`, `『…』`, `"…"` — to a content-free isotropic block and bare tags to the trained rows; a LoRA trained through a pack (`ss_ext_pack_sha` in its metadata) is checked against the loaded pack and a mismatch is logged. Packs: [anima-vocab-pack-cjk](https://huggingface.co/sorryhyun/anima-vocab-pack-cjk) (Japanese rendering trained; `preview3` needs this node ≥ 3.12.0, `preview4` ≥ 3.13.0, `jp_v1` ≥ 3.14.0; ko/zh not trained yet).
+
+### Anima Merged Loader (CJK)
+
+| Input | Purpose |
+|-------|---------|
+| `unet_name` | a merged Anima checkpoint from `models/diffusion_models/` |
+| `clip_name` | Anima's stock Qwen3 0.6B text encoder from `models/text_encoders/` |
+| `weight_dtype` | as UNETLoader |
+
+Replaces UNETLoader + CLIPLoader + Anima Vocab Pack Loader for a checkpoint that carries its pack: the trained rows sit under `llm_adapter.ext_embed.weight` and the pack's `.json` in the file's metadata (written by anima_lora's `scripts/toolkits/merge_vocab_pack.py`; e.g. [anima-jp-extended](https://huggingface.co/sorryhyun/anima-jp-extended)). Returns a MODEL and a CLIP with the pack applied, so it renders exactly as the same DiT + pack through the Vocab Pack Loader, and English-only prompts render exactly as plain Anima. The stock UNETLoader also loads such a file, as plain Anima (no Japanese), logging the one unexpected key. A file without a pack loads as plain Anima with a warning.
 
 ## How each component applies
 
@@ -78,14 +88,32 @@ For both HydraLoRA and ReFT we install a `forward_hook` rather than overriding `
 | `adapter.py` | LoRA / Hydra / ReFT loading, parsing, hook install |
 | `fera.py` | Author-faithful + plan2 stacked-experts FeRA loading |
 | `soft_tokens.py` | SoftREPA soft-token bank loading + per-block splice pre-hooks |
-| `vocab_pack.py` | CJK vocab-pack loading, tokenizer wrap + `llm_adapter.embed` hooks |
-| `nodes.py` | `AnimaAdapterLoader` / `AnimaFeraLoader` / `AnimaSoftTokensLoader` / `AnimaTurboPerStepExpertLoader` / `AnimaVocabPackLoader` |
+| `vocab_pack.py` | CJK vocab-pack loading (pair or merged checkpoint), tokenizer wrap + `llm_adapter.embed` hooks |
+| `nodes.py` | `AnimaAdapterLoader` / `AnimaFeraLoader` / `AnimaSoftTokensLoader` / `AnimaTurboPerStepExpertLoader` / `AnimaVocabPackLoader` / `AnimaMergedLoader` |
 | `__init__.py` | Re-exports `NODE_CLASS_MAPPINGS` / `NODE_DISPLAY_NAME_MAPPINGS` |
 | `_vendor/` | Generated by `scripts/sync_vendor.py` — bundled copy of the router-compute kernels so the node works when not sitting inside the anima_lora repo |
 
 The pure-compute router math (FEI 2-band / FEI n-band high-to-low, σ sinusoidal features, σ-band partition mask) lives in `library/inference/router_compute.py` in the main repo. `adapter.py` resolves it live when the node is inside anima_lora, falls back to `_vendor/library/inference/router_compute.py` when standalone. Trained router weights are bit-sensitive to these kernels, so the vendored copy must stay in lockstep with the live tree — re-run `make vendor-sync` (or `python scripts/sync_vendor.py`) before publishing a new node version.
 
 ## Changelog
+
+### 3.15.0 — 2026-10-08 — Anima Merged Loader (CJK)
+
+New `AnimaMergedLoader` node `(unet_name, clip_name, weight_dtype) → (MODEL, CLIP)`
+for a DiT file that carries a vocab pack (`llm_adapter.ext_embed.weight` +
+the pack's `.json` in metadata `ss_ext_pack_mapping`). The pack is split off
+the state dict before the DiT is built, then applied as the Vocab Pack Loader
+applies it; the pack digest is the pair's, so a LoRA stamped with
+`ss_ext_pack_sha` is checked the same way. Checked on `anima_jp_extended`
+(base DiT + `jp_v1`): EN renders bitwise equal to UNETLoader + CLIPLoader, JA
+renders bitwise equal to the Vocab Pack Loader on the pair.
+
+### 3.14.0 — 2026-10-05 — vocab pack: dot runs
+
+A pack with `dots` in its `.json` rewrites runs of `・ ･ . ． ‥ …` by dot
+count on the T5 side (`はぁ・・・` / `はぁ...` / `はぁ…` share the `…` row); a
+run of only `.` / `…` rewrites only next to Japanese, so EN prompts are
+unaffected. `jp_v1` is built on it. Vendored `ext_vocab.py` re-synced.
 
 ### 3.13.0 — 2026-09-30 — vocab pack: encode fold
 
