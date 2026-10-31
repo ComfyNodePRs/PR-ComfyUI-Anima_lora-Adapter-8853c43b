@@ -1,7 +1,9 @@
 """fp32 residual stream for Anima, as anima_lora's ``--stream fp32``
 (``library/anima/stream.py``): the stream, modulation, embedder and head run in fp32 around
 the block GEMMs, which stay in the model's own format (bf16, or INT8 / fp8 on a quantized
-file). The q / k norms and RoPE stay there too: ComfyUI runs them as one fused kernel.
+file). The q / k norms and RoPE run in fp32 too: ComfyUI fuses them into one kernel that
+follows its input's dtype, so forward hooks widen what ``q_proj`` and ``k_proj`` return, and
+an ``attn_op`` object patch rounds q and k back on entry to FA2.
 
 No weight changes, so any loaded MODEL can be patched. An ``APPLY_MODEL`` wrapper keeps the
 fp32 input that ``_apply_model`` would truncate, and a ``DIFFUSION_MODEL`` wrapper hands it
@@ -25,6 +27,7 @@ import comfy.patcher_extension
 import comfy.sd
 import folder_paths
 import torch
+from comfy.ldm.modules.attention import AttentionTensorContainer
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +43,17 @@ STREAM_READERS = (
     "cross_attn.v_proj",
     "mlp.layer1",
 )
+QK_PROJECTIONS = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "cross_attn.q_proj",
+    "cross_attn.k_proj",
+)
 STREAM_MODES = ("fp32", "bf16")
 
 
 def _fp32_ops(dit):
-    """The weighted ops that read fp32: everything but the block GEMMs and q / k norms."""
+    """The weighted ops that read fp32: everything but the block GEMMs."""
     yield dit.x_embedder
     yield dit.t_embedder
     yield dit.t_embedding_norm
@@ -53,6 +62,9 @@ def _fp32_ops(dit):
         yield block.adaln_modulation_self_attn
         yield block.adaln_modulation_cross_attn
         yield block.adaln_modulation_mlp
+        for attn in (block.self_attn, block.cross_attn):
+            yield attn.q_norm
+            yield attn.k_norm
 
 
 def apply_model_wrapper(executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options={}, **kwargs):
@@ -117,9 +129,32 @@ def int8_kernel_fp32_(model):
     return paths
 
 
-def stream_fp32_(model):
+def rope_fp32_(model, compute):
+    """q and k leave their projections in fp32 and reach FA2 in ``compute``."""
+
+    def to_fp32(_module, _inputs, output):
+        return output.to(compute).float()
+
+    def rounded(attn_op):
+        def run(q, k, v, **kwargs):
+            q = AttentionTensorContainer(q.take().to(compute))
+            k = AttentionTensorContainer(k.take().to(compute))
+            return attn_op(q, k, v, **kwargs)
+
+        return run
+
+    dit = model.get_model_object("diffusion_model")
+    for i, block in enumerate(dit.blocks):
+        for name in QK_PROJECTIONS:
+            _add_hook(model, f"diffusion_model.blocks.{i}.{name}._forward_hooks", to_fp32)
+        for name, attn in (("self_attn", block.self_attn), ("cross_attn", block.cross_attn)):
+            model.add_object_patch(f"diffusion_model.blocks.{i}.{name}.attn_op", rounded(attn.attn_op))
+
+
+def stream_fp32_(model, rope=True):
     """Installs the stream on ``model``, a patcher already cloned for this node. Returns
-    whether it did: anything it cannot run on stays as it is, so a graph keeps working."""
+    whether it did: anything it cannot run on stays as it is, so a graph keeps working.
+    ``rope=False`` leaves the q / k norms and RoPE in the compute dtype."""
     dit = model.get_model_object("diffusion_model")
     if not all(hasattr(dit, name) for name in ("blocks", "final_layer", "t_embedding_norm")):
         logger.warning("Anima fp32 stream: not an Anima DiT, leaving this model as it is.")
@@ -137,6 +172,8 @@ def stream_fp32_(model):
             path = f"diffusion_model.blocks.{i}.{name}"
             if path not in int8:
                 _add_hook(model, f"{path}._forward_pre_hooks", to_compute)
+    if rope:
+        rope_fp32_(model, compute)
     patcher_extension = comfy.patcher_extension
     model.remove_wrappers_with_key(patcher_extension.WrappersMP.APPLY_MODEL, WRAPPER_KEY)
     model.remove_wrappers_with_key(patcher_extension.WrappersMP.DIFFUSION_MODEL, WRAPPER_KEY)
@@ -156,8 +193,9 @@ class AnimaStreamFP32:
     FUNCTION = "patch"
     CATEGORY = "loaders"
     DESCRIPTION = (
-        "Runs the Anima DiT with an fp32 residual stream, modulation, embedder and head "
-        "around the block GEMMs (bf16, INT8 or fp8). No weight is reloaded. Anima Adapter "
+        "Runs the Anima DiT with an fp32 residual stream, modulation, q / k norms, RoPE, "
+        "embedder and head around the block GEMMs (bf16, INT8 or fp8). No weight is "
+        "reloaded. Anima Adapter "
         "Loader applies the same patch through its stream input."
     )
 
@@ -192,8 +230,9 @@ class AnimaInt8Loader:
                         "default": "fp32",
                         "tooltip": (
                             "DiT residual stream precision. fp32: the stream, "
-                            "modulation, embedder and head run in fp32 around the "
-                            "INT8 block GEMMs. bf16: only the kernels' input is fp32."
+                            "modulation, q / k norms, RoPE, embedder and head run in "
+                            "fp32 around the INT8 block GEMMs. bf16: only the kernels' "
+                            "input is fp32."
                         ),
                     },
                 ),

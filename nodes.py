@@ -113,9 +113,10 @@ class AnimaAdapterLoader:
                         "default": "fp32",
                         "tooltip": (
                             "DiT residual stream precision. fp32: the stream, "
-                            "modulation, embedder and head run in fp32 around the "
-                            "block GEMMs, which stay bf16, INT8 or fp8. No weight is "
-                            "reloaded. bf16: ComfyUI's forward, unchanged."
+                            "modulation, q / k norms, RoPE, embedder and head run in "
+                            "fp32 around the block GEMMs, which stay bf16, INT8 or "
+                            "fp8. No weight is reloaded. bf16: ComfyUI's forward, "
+                            "unchanged."
                         ),
                     },
                 ),
