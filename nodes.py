@@ -34,6 +34,7 @@ from .adapter import apply_adapter
 from .fera import apply_fera
 from .soft_tokens import apply_soft_tokens
 from .step_expert import apply_step_expert, parse_step_expert
+from .stream import AnimaInt8Loader, STREAM_MODES, AnimaStreamFP32, stream_fp32_
 from .vocab_pack import (
     VocabPackTokenizer,
     apply_vocab_pack,
@@ -105,6 +106,20 @@ class AnimaAdapterLoader:
                     },
                 ),
             },
+            "optional": {
+                "stream": (
+                    STREAM_MODES,
+                    {
+                        "default": "fp32",
+                        "tooltip": (
+                            "DiT residual stream precision. fp32: the stream, "
+                            "modulation, embedder and head run in fp32 around the "
+                            "block GEMMs, which stay bf16, INT8 or fp8. No weight is "
+                            "reloaded. bf16: ComfyUI's forward, unchanged."
+                        ),
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("MODEL",)
@@ -124,10 +139,12 @@ class AnimaAdapterLoader:
         "Hydra einsum. ReFT installs per-block forward hooks."
     )
 
-    def apply(self, model, adapter, strength_lora, strength_reft):
+    def apply(self, model, adapter, strength_lora, strength_reft, stream="fp32"):
         new_model = model.clone()
         file_path = folder_paths.get_full_path("loras", adapter)
         apply_adapter(new_model, file_path, strength_lora, strength_reft)
+        if stream == "fp32":
+            stream_fp32_(new_model)
         return (new_model,)
 
 
@@ -359,7 +376,11 @@ class AnimaVocabPackLoader:
 
     @classmethod
     def INPUT_TYPES(cls):
-        packs = folder_paths.get_filename_list("vocab_packs")
+        packs = [
+            name
+            for name in folder_paths.get_filename_list("vocab_packs")
+            if name.endswith(".safetensors")
+        ]
         return {
             "required": {
                 "model": ("MODEL",),
@@ -482,6 +503,8 @@ NODE_CLASS_MAPPINGS = {
     "AnimaTurboPerStepExpertLoader": AnimaTurboPerStepExpertLoader,
     "AnimaVocabPackLoader": AnimaVocabPackLoader,
     "AnimaMergedLoader": AnimaMergedLoader,
+    "AnimaStreamFP32": AnimaStreamFP32,
+    "AnimaInt8Loader": AnimaInt8Loader,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -491,4 +514,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "AnimaTurboPerStepExpertLoader": "Anima Turbo Per-Step Expert Loader",
     "AnimaVocabPackLoader": "Anima Vocab Pack Loader (CJK)",
     "AnimaMergedLoader": "Anima Merged Loader (CJK)",
+    "AnimaStreamFP32": "Anima fp32 Stream",
+    "AnimaInt8Loader": "Anima INT8 Loader",
 }

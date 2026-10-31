@@ -17,6 +17,8 @@ Chain them `MODEL → <adapter or fera> → AnimaSoftTokensLoader → MODEL` whe
 
 Full user-facing docs and changelog live in `README.md`. This file is for code-level edits to the node.
 
+`AnimaStreamFP32` and the Adapter Loader's optional `stream` input (`stream.py`, fp32 by default) run the stream, modulation, embedder and head in fp32. An `APPLY_MODEL` wrapper keeps the input `_apply_model` truncates, a `DIFFUSION_MODEL` wrapper hands it to the forward, and object-patched pre-hooks cast what the block linears read back to the compute dtype. `AnimaInt8Loader` loads an INT8 file. `int8_kernel_fp32_` gives its block linears an fp32 input and rounds the output back, for comfy-kitchen#289; `stream_fp32_` applies it too and leaves those linears out of its compute-dtype pre-hooks, or the bug would return. Remove it when a kitchen release carries the fix. Plain LoRA, on bf16 and INT8, is checked against `library` (`bench/anima_stream/comfy_check.py` in anima_lora); the other loaders are not.
+
 ## Files
 
 | File | Role |
